@@ -9,8 +9,13 @@ import java.util.List;
 import javax.inject.Inject;
 
 import org.gradle.api.DefaultTask;
+import org.gradle.api.file.ConfigurableFileCollection;
 import org.gradle.api.file.DirectoryProperty;
+import org.gradle.api.provider.ListProperty;
 import org.gradle.api.provider.Property;
+import org.gradle.api.provider.Provider;
+import org.gradle.api.tasks.Input;
+import org.gradle.api.tasks.InputFiles;
 import org.gradle.api.tasks.Internal;
 import org.gradle.api.tasks.OutputDirectory;
 import org.gradle.api.tasks.TaskAction;
@@ -24,40 +29,72 @@ import com.google.gson.GsonBuilder;
 @UntrackedTask(because = "Always want to rerun")
 public abstract class BinaryCompileCommandsTask extends DefaultTask {
 
+    // Keep the compile task out of the configuration cache.
+    private final transient Property<AbstractNativeSourceCompileTask> compileTask;
+    private final transient Property<BuildType> buildType;
     private final File projectDir;
+    private final File gradleUserHome;
+    private final Provider<NativeCompileSpec> compiler;
 
     @Inject
     public BinaryCompileCommandsTask() {
         projectDir = getProject().getProjectDir();
+        gradleUserHome = getProject().getGradle().getGradleUserHomeDir();
+        compileTask = getProject().getObjects().property(AbstractNativeSourceCompileTask.class);
+        compileTask.finalizeValueOnRead();
+        buildType = getProject().getObjects().property(BuildType.class);
+
+        // Keep producer dependencies intact. Gradle evaluates project providers when storing the cache.
+        getSources().from(compileTask.map(AbstractNativeSourceCompileTask::getSource));
+        getIncludes().from(compileTask.map(AbstractNativeSourceCompileTask::getIncludes));
+        getSystemIncludes().from(compileTask.map(AbstractNativeSourceCompileTask::getSystemIncludes));
+        getCompilerArgs().set(compileTask.flatMap(AbstractNativeSourceCompileTask::getCompilerArgs));
+        compiler = getProject().provider(() -> NativeCompileSpec.compilerSettings(compileTask.get(), buildType.get()));
     }
 
     @Internal
-    public abstract Property<AbstractNativeSourceCompileTask> getCompileTask();
+    public Property<AbstractNativeSourceCompileTask> getCompileTask() {
+        return compileTask;
+    }
 
     @Internal
-    public abstract Property<BuildType> getBuildType();
+    public Property<BuildType> getBuildType() {
+        return buildType;
+    }
+
+    @InputFiles
+    public abstract ConfigurableFileCollection getSources();
+
+    @InputFiles
+    public abstract ConfigurableFileCollection getIncludes();
+
+    @InputFiles
+    public abstract ConfigurableFileCollection getSystemIncludes();
+
+    @Input
+    public abstract ListProperty<String> getCompilerArgs();
 
     @OutputDirectory
     public abstract DirectoryProperty getOutputDirectory();
 
     @TaskAction
     public void execute() throws IOException {
-        AbstractNativeSourceCompileTask task = getCompileTask().get();
-        NativeCompileSpec spec = NativeCompileSpec.fromCompile(task, getBuildType().get());
+        NativeCompileSpec spec = compiler.get();
+        spec.addInputs(gradleUserHome, getIncludes(), getSystemIncludes(), getCompilerArgs().get());
+        List<String> arguments = new ArrayList<>();
+        arguments.add(spec.getCompileTool().getAbsolutePath());
+        arguments.addAll(spec.getTransformer().transform(spec));
 
         File ccFile = getOutputDirectory().file(CompileCommand.COMPILE_COMMANDS_FILE_NAME).get().getAsFile();
 
-        List<String> args = spec.getTransformer().transform(spec);
         List<CompileCommand> commands = new ArrayList<>();
 
-        for (File f : task.getSource()) {
+        for (File f : getSources()) {
             CompileCommand c = new CompileCommand();
             c.directory = projectDir.getAbsolutePath();
             c.file = f.getAbsolutePath();
             c.output = spec.getNamingScheme().map(f).getAbsolutePath();
-            c.arguments = new ArrayList<>(args.size() + 1);
-            c.arguments.add(spec.getCompileTool().getAbsolutePath());
-            c.arguments.addAll(args);
+            c.arguments = new ArrayList<>(arguments);
             c.arguments.add("-o");
             c.arguments.add(c.output);
             c.arguments.add(c.file);
