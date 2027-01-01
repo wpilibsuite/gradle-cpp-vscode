@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import org.gradle.api.Buildable;
@@ -18,6 +19,7 @@ import org.gradle.api.internal.file.SubtractingFileCollection;
 import org.gradle.api.internal.file.collections.FileCollectionAdapter;
 import org.gradle.api.internal.file.collections.MinimalFileSet;
 import org.gradle.api.internal.file.collections.ProviderBackedFileCollection;
+import org.gradle.api.internal.provider.BuildableBackedProvider;
 import org.gradle.api.internal.tasks.AbstractTaskDependencyResolveContext;
 import org.gradle.api.internal.tasks.DefaultTaskDependencyFactory;
 import org.gradle.api.internal.tasks.TaskDependencyContainer;
@@ -75,6 +77,29 @@ public final class NativeSourceFiles {
     return roots;
   }
 
+  private FileCollection expandElements(ProviderBackedFileCollection files) {
+    if (!(files.getProvider() instanceof BuildableBackedProvider<?, ?> elements)
+        || elements.getType() != Set.class) {
+      return files;
+    }
+
+    // Gradle 9.2 exposes the collection behind getElements() only through
+    // this field. Visiting its dependencies would lose filters and subtraction.
+    Object backing;
+    try {
+      var field = BuildableBackedProvider.class.getDeclaredField("buildable");
+      backing = field.trySetAccessible() ? field.get(elements) : null;
+    } catch (ReflectiveOperationException | SecurityException ignored) {
+      // Preserve the provider if this Gradle version uses another layout.
+      return files;
+    }
+    if (backing instanceof FileCollection collection) {
+      FileCollection expanded = expand(collection);
+      return expanded == collection ? files : expanded;
+    }
+    return files;
+  }
+
   // A wrapper can carry its own builtBy tasks. Keep it in the task graph
   // when replacing its contents with the underlying directory collections.
   FileCollection expand(FileCollection files) {
@@ -104,11 +129,11 @@ public final class NativeSourceFiles {
         }
       });
     } else if (files instanceof CompositeFileCollection composite && !(files instanceof FileTree)) {
-      // For a known producer, visitDependencies exposes the provider's inputs.
-      // Rebuilding from them would discard transformations such as elements.map.
+      // Only an unmodified elements view can be replaced by its backing
+      // collection. Preserve the transformations of mapped providers.
       if (files instanceof ProviderBackedFileCollection provider
           && provider.getProvider().getProducer().isKnown()) {
-        return files;
+        return expandElements(provider);
       }
       visitInputs(composite, roots::add);
       boolean changed = false;

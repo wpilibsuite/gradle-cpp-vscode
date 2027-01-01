@@ -253,6 +253,10 @@ class ConfigurationCacheTest extends Specification {
     [task, view] << [['generateVsCodeConfig', 'generateCompileCommands'], [
         'shared.sourceDirectories',
         'files(shared.sourceDirectories)',
+        'files(shared.sourceDirectories).elements',
+        'shared.sourceDirectories.elements',
+        'files(shared.sourceDirectories, "src/ignored").filter { it.name != "ignored" }.elements',
+        '(files(shared.sourceDirectories, "src/ignored") - files("src/ignored")).elements',
         '(files("src/ignored") + shared.sourceDirectories).filter { it.name != "ignored" }',
         '(shared.sourceDirectories + files("src/ignored")) - files("src/ignored")',
         'providers.provider { shared.sourceDirectories }'
