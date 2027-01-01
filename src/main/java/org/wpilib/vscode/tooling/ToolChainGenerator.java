@@ -8,7 +8,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-import org.gradle.api.Project;
+import org.gradle.api.file.FileCollection;
+import org.gradle.api.file.SourceDirectorySet;
 import org.gradle.internal.os.OperatingSystem;
 import org.gradle.language.base.LanguageSourceSet;
 import org.gradle.language.c.CSourceSet;
@@ -35,6 +36,7 @@ import org.wpilib.vscode.VsCodeConfigurationExtension;
 import org.wpilib.vscode.dependencies.SourceContainingNativeDependencySet;
 import org.wpilib.vscode.tooling.models.BinaryObject;
 import org.wpilib.vscode.tooling.models.BinaryObjectImpl;
+import org.wpilib.vscode.tooling.models.Source;
 import org.wpilib.vscode.tooling.models.SourceBinaryPairImpl;
 import org.wpilib.vscode.tooling.models.SourceSet;
 import org.wpilib.vscode.tooling.models.SourceSetImpl;
@@ -49,11 +51,87 @@ public class ToolChainGenerator {
     return path;
   }
 
-  public static Set<ToolChains> generateToolChains(VsCodeConfigurationExtension ext) {
-    if (ext._toolChainsStore != null) {
-      return ext._toolChainsStore;
+  public record BinaryDependencies(ToolChains platform, BinaryObject binary,
+      List<FileCollection> headers, List<FileCollection> sources) {}
+
+  public record SourceDirectories(Source target, List<FileCollection> roots) {}
+
+  // Keep Gradle file collections separate from the plain model serialized to JSON.
+  public static final class Inputs {
+    private final Set<ToolChains> toolChains = new LinkedHashSet<>();
+    private final List<BinaryDependencies> dependencies = new ArrayList<>();
+    private final List<SourceDirectories> sourceDirectories = new ArrayList<>();
+
+    private void addSource(Source target, SourceDirectorySet directories) {
+      sourceDirectories.add(new SourceDirectories(target, NativeSourceFiles.directoryRoots(directories)));
+      target.getIncludes().addAll(directories.getIncludes());
+      target.getExcludes().addAll(directories.getExcludes());
     }
-    Set<ToolChains> toolChains = new LinkedHashSet<>();
+
+    public List<FileCollection> getDependencyRoots() {
+      List<FileCollection> roots = new ArrayList<>();
+      for (BinaryDependencies dep : dependencies) {
+        roots.addAll(dep.headers());
+        roots.addAll(dep.sources());
+      }
+      for (SourceDirectories source : sourceDirectories) {
+        roots.addAll(source.roots());
+      }
+      return roots;
+    }
+
+    private static Set<String> paths(List<FileCollection> collections) {
+      Set<String> paths = new LinkedHashSet<>();
+      for (FileCollection roots : collections) {
+        for (File root : roots) {
+          paths.add(root.toString() + File.separator);
+        }
+      }
+      return paths;
+    }
+
+    public Set<ToolChains> resolve() {
+      // Source directories participate in the hash of a source/binary pair.
+      for (ToolChains tc : toolChains) {
+        tc.getSourceBinaries().clear();
+      }
+      for (SourceDirectories source : sourceDirectories) {
+        source.target().setSrcDirs(paths(source.roots()).stream()
+            .map(ToolChainGenerator::normalizeDriveLetter)
+            .collect(Collectors.toCollection(LinkedHashSet::new)));
+      }
+      for (BinaryDependencies dep : dependencies) {
+        Set<String> headers = paths(dep.headers());
+        Set<String> sources = paths(dep.sources());
+        BinaryObject bin = dep.binary();
+        bin.getLibHeaders().addAll(headers);
+        ToolChains tc = dep.platform();
+        tc.getAllLibFiles().addAll(headers);
+        tc.getAllLibFiles().addAll(sources);
+        tc.getAllLibHeaders().addAll(headers);
+        tc.getAllLibSources().addAll(sources);
+
+        for (SourceSet ss : bin.getSourceSets()) {
+          tc.getSourceBinaries().add(new SourceBinaryPairImpl(ss, ss.getSource(),
+              bin.getComponentName(), bin.isExecutable(), bin.isSharedLibrary()));
+          tc.getSourceBinaries().add(new SourceBinaryPairImpl(ss, ss.getExportedHeaders(),
+              bin.getComponentName(), bin.isExecutable(), bin.isSharedLibrary()));
+        }
+      }
+      return toolChains;
+    }
+  }
+
+  public static Set<ToolChains> generateToolChains(VsCodeConfigurationExtension ext) {
+    if (ext._toolChainsStore == null) {
+      ext._toolChainsStore = prepare(ext).resolve();
+    }
+    return ext._toolChainsStore;
+  }
+
+  public static Inputs prepare(VsCodeConfigurationExtension ext) {
+    Inputs inputs = new Inputs();
+    Set<ToolChains> toolChains = inputs.toolChains;
 
     for (NativeBinarySpec bin : ext._binaries) {
       if (!bin.isBuildable()) {
@@ -61,8 +139,6 @@ public class ToolChainGenerator {
       }
 
       BinaryObjectImpl bo = new BinaryObjectImpl();
-
-      Set<String> libSources = new LinkedHashSet<>();
 
       for (LanguageSourceSet sSet : bin.getInputs()) {
         if (sSet instanceof HeaderExportingSourceSet) {
@@ -72,15 +148,8 @@ public class ToolChainGenerator {
           HeaderExportingSourceSet hSet = (HeaderExportingSourceSet) sSet;
           SourceSetImpl s = new SourceSetImpl();
 
-          s.getSource().setSrcDirs(hSet.getSource().getSrcDirs().stream().map(x -> normalizeDriveLetter(x.toString()) + File.separator).collect(Collectors.toSet()));
-
-          s.getSource().getIncludes().addAll(hSet.getSource().getIncludes());
-          s.getSource().getExcludes().addAll(hSet.getSource().getExcludes());
-
-          s.getExportedHeaders().setSrcDirs(hSet.getExportedHeaders().getSrcDirs().stream().map(x -> normalizeDriveLetter(x.toString()) + File.separator).collect(Collectors.toSet()));
-
-          s.getExportedHeaders().getIncludes().addAll(hSet.getExportedHeaders().getIncludes());
-          s.getExportedHeaders().getExcludes().addAll(hSet.getExportedHeaders().getExcludes());
+          inputs.addSource(s.getSource(), hSet.getSource());
+          inputs.addSource(s.getExportedHeaders(), hSet.getExportedHeaders());
 
           for (Map.Entry<String, String> macro : bin.getCppCompiler().getMacros().entrySet()) {
             if (macro.getValue() == null) {
@@ -114,18 +183,6 @@ public class ToolChainGenerator {
             s.cpp = false;
           }
 
-        }
-      }
-
-      for (NativeDependencySet dep : bin.getLibs()) {
-        for (File f : dep.getIncludeRoots()) {
-          bo.getLibHeaders().add(f.toString() + File.separator);
-        }
-        if (dep instanceof SourceContainingNativeDependencySet) {
-          SourceContainingNativeDependencySet sourceDep = (SourceContainingNativeDependencySet)dep;
-          for (File f : sourceDep.getSourceRoots()) {
-            libSources.add(f.toString() + File.separator);
-          }
         }
       }
 
@@ -241,28 +298,19 @@ public class ToolChainGenerator {
 
       }
 
-      tc.getAllLibFiles().addAll(bo.libHeaders);
-      tc.getAllLibFiles().addAll(libSources);
-      tc.getAllLibHeaders().addAll(bo.libHeaders);
-      tc.getAllLibSources().addAll(libSources);
-      tc.getBinaries().add(bo);
-
-    }
-
-    for(ToolChains tc : toolChains) {
-      List<BinaryObject> binaries = tc.getBinaries();
-      for(int i = 0; i < binaries.size(); i++) {
-
-        BinaryObject bin = binaries.get(i);
-        tc.getNameBinaryMap().put(bin.getComponentName(), i);
-        for(SourceSet ss : bin.getSourceSets()) {
-          tc.getSourceBinaries().add(new SourceBinaryPairImpl(ss, ss.getSource(), bin.getComponentName(), bin.isExecutable(), bin.isSharedLibrary()));
-          tc.getSourceBinaries().add(new SourceBinaryPairImpl(ss, ss.getExportedHeaders(), bin.getComponentName(), bin.isExecutable(), bin.isSharedLibrary()));
+      List<FileCollection> headers = new ArrayList<>();
+      List<FileCollection> sources = new ArrayList<>();
+      for (NativeDependencySet dep : bin.getLibs()) {
+        headers.add(dep.getIncludeRoots());
+        if (dep instanceof SourceContainingNativeDependencySet sourceDep) {
+          sources.add(sourceDep.getSourceRoots());
         }
       }
+      inputs.dependencies.add(new BinaryDependencies(tc, bo, headers, sources));
+      tc.getNameBinaryMap().put(bo.getComponentName(), tc.getBinaries().size());
+      tc.getBinaries().add(bo);
     }
 
-    ext._toolChainsStore = toolChains;
-    return toolChains;
+    return inputs;
   }
 }
