@@ -181,6 +181,261 @@ class ConfigurationCacheTest extends Specification {
     }
   }
 
+  def "#task follows shared source and exported header directory views via #view"() {
+    given:
+    def original = new File(projectDir, 'templates/first')
+    new File(original, 'cpp').mkdirs()
+    new File(original, 'include').mkdirs()
+    new File(original, 'cpp/extra.cpp').text = 'int extra() { return 1; }'
+    new File(original, 'include/extra.h').text = 'int extra();'
+    new File(original, 'cpp/ignored.cpp').text = '// Excluded by the source set'
+    buildFile << """
+      def generator = tasks.register('generateFiles', Copy) {
+        from 'templates'
+        into layout.buildDirectory.dir('generated')
+      }
+      def directoryView = { name ->
+        def shared = objects.sourceDirectorySet(name, name)
+        shared.srcDir 'src/shared'
+        def generated = files('build/generated/first/' + name, 'build/generated/second/' + name)
+        shared.srcDir generated.filter { it.isDirectory() }
+        def dirs = ${view}
+        // Exercise builtBy on the wrapper as well as on the original collection.
+        if (dirs instanceof ConfigurableFileCollection) {
+          dirs.builtBy(generator)
+        } else {
+          generated.builtBy(generator)
+        }
+        return dirs
+      }
+      def cppDirs = directoryView('cpp')
+      def headerDirs = directoryView('include')
+      model {
+        components {
+          main {
+            sources {
+              cpp {
+                source.srcDir 'src/main/cpp'
+                source.srcDir cppDirs
+                source.include '**/*.cpp'
+                source.exclude { it.name == 'ignored.cpp' }
+                exportedHeaders.srcDir 'src/main/headers'
+                exportedHeaders.srcDir headerDirs
+              }
+            }
+          }
+        }
+      }
+    """
+    def generate = runner(task)
+
+    when:
+    def result = generate.build()
+
+    then:
+    result.task(':generateFiles').outcome == SUCCESS
+    verifySharedDirectories(task, 'first')
+
+    when:
+    runner('clean').build()
+    assert original.renameTo(new File(projectDir, 'templates/second'))
+    def repeat = generate.build()
+
+    then:
+    repeat.output.contains('Configuration cache entry reused')
+    repeat.task(':generateFiles').outcome == SUCCESS
+    verifySharedDirectories(task, 'second')
+
+    where:
+    [task, view] << [['generateVsCodeConfig', 'generateCompileCommands'], [
+        'shared.sourceDirectories',
+        'files(shared.sourceDirectories)',
+        'providers.provider { shared.sourceDirectories }'
+    ]].combinations()
+  }
+
+  private void verifySharedDirectories(String task, String name) {
+    if (task == 'generateVsCodeConfig') {
+      verifyGeneratedDirectory('source', "$name/cpp")
+      verifyGeneratedDirectory('exportedHeaders', "$name/include")
+    } else {
+      def generated = new File(projectDir, "build/generated/$name")
+      def expected = [new File(sources, 'main.cpp'), new File(generated, 'cpp/extra.cpp')]*.canonicalPath
+      def header = new File(generated, 'include').canonicalPath
+      compilationDatabases().each { entries ->
+        assert entries*.file.toSet() == expected.toSet()
+        assert entries.every { header in it.arguments || "/I$header".toString() in it.arguments }
+      }
+    }
+  }
+
+  def "#task resolves generated headers for a linked native library built by its #producer"() {
+    given:
+    def original = new File(projectDir, 'templates/first')
+    original.mkdirs()
+    new File(original, 'math.h').text = 'int answer();'
+    ['math', 'other'].each { component ->
+      def dir = new File(projectDir, "src/$component/cpp")
+      dir.mkdirs()
+      new File(dir, "${component}.cpp").text = '// Source'
+    }
+    buildFile << """
+      def generator = tasks.register('generateHeaders', Copy) {
+        from 'templates'
+        into layout.buildDirectory.dir('generated')
+      }
+      def generated = files('build/generated/first', 'build/generated/second')
+          ${producer == 'directory' ? '.builtBy(generator)' : ''}.filter { it.isDirectory() }
+      model {
+        components {
+          math(NativeLibrarySpec) {
+            sources {
+              cpp {
+                ${producer == 'source set' ? 'builtBy generator' : ''}
+                exportedHeaders.srcDir generated
+                exportedHeaders.srcDir 'src/math/headers'
+              }
+            }
+          }
+          main { binaries.all { lib library: 'math', linkage: 'static' } }
+          other(NativeExecutableSpec) {}
+        }
+      }
+    """
+    def generate = runner(task)
+
+    when:
+    def result = generate.build()
+
+    then:
+    result.task(':generateHeaders').outcome == SUCCESS
+    verifyLinkedHeaders(task, 'first')
+
+    when:
+    runner('clean').build()
+    assert original.renameTo(new File(projectDir, 'templates/second'))
+    def repeat = generate.build()
+
+    then:
+    repeat.output.contains('Configuration cache entry reused')
+    repeat.task(':generateHeaders').outcome == SUCCESS
+    verifyLinkedHeaders(task, 'second')
+
+    where:
+    [task, producer] << [['generateVsCodeConfig', 'generateCompileCommands'], ['directory', 'source set']].combinations()
+  }
+
+  private void verifyLinkedHeaders(String task, String name) {
+    def generated = new File(projectDir, "build/generated/$name").canonicalPath
+    def headers = new File(projectDir, 'src/math/headers').canonicalPath
+    if (task == 'generateVsCodeConfig') {
+      def config = new JsonSlurper().parse(new File(projectDir, 'build/vscodeconfig.json'))
+      assert config
+      config.each { platform ->
+        def expected = [generated, headers].collect { it + File.separator }
+        assert platform.binaries.find { it.componentName == 'main' }.libHeaders == expected
+        assert platform.binaries.find { it.componentName == 'other' }.libHeaders.empty
+        assert platform.allLibHeaders == expected
+        assert platform.allLibFiles == expected
+      }
+    } else {
+      compilationDatabases().each { entries ->
+        assert entries.collect { new File(it.file).name }.toSet() == ['main.cpp', 'math.cpp', 'other.cpp'] as Set
+        entries.each { command ->
+          def includes = command.arguments.collect { it.replaceFirst('^/I', '') }
+          if (new File(command.file).name == 'other.cpp') {
+            assert !(generated in includes)
+          } else {
+            assert includes.indexOf(generated) >= 0
+            assert includes.indexOf(generated) < includes.indexOf(headers)
+          }
+        }
+      }
+    }
+  }
+
+  def "#task resolves generated #kind from directory views"() {
+    given:
+    def original = new File(projectDir, 'templates/first')
+    original.mkdirs()
+    new File(original, 'header.h').text = '// Generated'
+    buildFile << '''
+      def generator = tasks.register('generateFiles', Copy) {
+        from 'templates'
+        into layout.buildDirectory.dir('generated')
+      }
+      def headers = objects.sourceDirectorySet('headers', 'headers')
+      headers.srcDir files('build/generated/first', 'build/generated/second')
+          .builtBy(generator).filter { it.isDirectory() }
+    '''
+    if (kind == 'system includes') {
+      buildFile << '''
+        model { tasks { withType(org.gradle.language.cpp.tasks.CppCompile) {
+          systemIncludes.from(headers.sourceDirectories)
+        } } }
+      '''
+    } else {
+      buildFile << '''
+        class Library implements NativeDependencySet, org.wpilib.vscode.dependencies.SourceContainingNativeDependencySet {
+          FileCollection includeRoots, sourceRoots, linkFiles, runtimeFiles
+        }
+        def sources = objects.sourceDirectorySet('sources', 'sources')
+        sources.srcDir files('build/generated/first/src', 'build/generated/second/src')
+            .builtBy(generator).filter { it.isDirectory() }
+        def library = new Library(includeRoots: headers.sourceDirectories, sourceRoots: sources.sourceDirectories,
+            linkFiles: files(), runtimeFiles: files())
+        model { components { main { binaries.all { lib library } } } }
+      '''
+      new File(original, 'src').mkdirs()
+      new File(original, 'src/extra.cpp').text = '// Generated'
+    }
+    def generate = runner(task)
+
+    when:
+    def result = generate.build()
+
+    then:
+    result.task(':generateFiles').outcome == SUCCESS
+    verifyDirectoryViews(task, 'first')
+
+    when:
+    runner('clean').build()
+    assert original.renameTo(new File(projectDir, 'templates/second'))
+    def repeat = generate.build()
+
+    then:
+    repeat.output.contains('Configuration cache entry reused')
+    repeat.task(':generateFiles').outcome == SUCCESS
+    verifyDirectoryViews(task, 'second')
+
+    where:
+    task                      | kind
+    'generateVsCodeConfig'    | 'custom dependency roots'
+    'generateCompileCommands' | 'system includes'
+  }
+
+  private void verifyDirectoryViews(String task, String name) {
+    def directory = new File(projectDir, "build/generated/$name")
+    if (task == 'generateCompileCommands') {
+      def header = directory.canonicalPath
+      compilationDatabases().flatten().each { command ->
+        def i = command.arguments.indexOf(header)
+        assert (i > 0 && command.arguments[i - 1] == '-isystem') || "/I$header".toString() in command.arguments
+      }
+    } else {
+      def header = directory.canonicalPath + File.separator
+      def source = new File(directory, 'src').canonicalPath + File.separator
+      def config = new JsonSlurper().parse(new File(projectDir, 'build/vscodeconfig.json'))
+      assert config
+      config.each { platform ->
+        assert platform.binaries.first().libHeaders == [header]
+        assert platform.allLibHeaders == [header]
+        assert platform.allLibSources == [source]
+        assert platform.allLibFiles.toSet() == [header, source] as Set
+      }
+    }
+  }
+
   def "#task resolves generated dependency roots after their producer runs"() {
     given:
     buildFile << '''

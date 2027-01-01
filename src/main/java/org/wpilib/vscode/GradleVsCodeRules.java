@@ -28,6 +28,7 @@ import org.gradle.process.internal.ExecActionFactory;
 import org.wpilib.vscode.compilecommands.BinaryCompileCommandsTask;
 import org.wpilib.vscode.compilecommands.CompileCommand;
 import org.wpilib.vscode.compilecommands.TargetedCompileCommandsTask;
+import org.wpilib.vscode.tooling.NativeSourceFiles;
 
 public class GradleVsCodeRules extends RuleSource {
   // Gradle also retains eachPlatform actions on the compiler tasks. Only collect
@@ -112,6 +113,8 @@ public class GradleVsCodeRules extends RuleSource {
             ((TaskContainerInternal) project.getTasks()).prepareForExecution(compileTask);
             return compileTask;
           }));
+          ccTask.getIncludes().from(ccTask.getCompileTask().map(task ->
+              NativeSourceFiles.includes(project.getObjects(), bin, task.getIncludes())));
           ccTask.getBuildType().set(bin.getBuildType());
           ccTask.getOutputDirectory().set(project.getLayout().getBuildDirectory().dir(CompileCommand.BINARY_COMPILE_COMMANDS_FOLDER + "/" + ccName));
         });

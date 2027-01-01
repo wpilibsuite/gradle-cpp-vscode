@@ -19,6 +19,7 @@ import org.gradle.nativeplatform.NativeBinarySpec;
 import org.gradle.nativeplatform.NativeDependencySet;
 import org.gradle.nativeplatform.NativeExecutableBinarySpec;
 import org.gradle.nativeplatform.SharedLibraryBinarySpec;
+import org.gradle.nativeplatform.internal.NativeBinarySpecInternal;
 import org.gradle.nativeplatform.platform.internal.NativePlatformInternal;
 import org.gradle.nativeplatform.toolchain.Clang;
 import org.gradle.nativeplatform.toolchain.GccCompatibleToolChain;
@@ -61,15 +62,18 @@ public class ToolChainGenerator {
     private final Set<ToolChains> toolChains = new LinkedHashSet<>();
     private final List<BinaryDependencies> dependencies = new ArrayList<>();
     private final List<SourceDirectories> sourceDirectories = new ArrayList<>();
+    // Keep the original views only while Gradle constructs the task graph.
+    private final transient List<FileCollection> producers = new ArrayList<>();
+    private final transient NativeSourceFiles files = new NativeSourceFiles(producers::add);
 
     private void addSource(Source target, SourceDirectorySet directories) {
-      sourceDirectories.add(new SourceDirectories(target, NativeSourceFiles.directoryRoots(directories)));
+      sourceDirectories.add(new SourceDirectories(target, files.directoryRoots(directories)));
       target.getIncludes().addAll(directories.getIncludes());
       target.getExcludes().addAll(directories.getExcludes());
     }
 
     public List<FileCollection> getDependencyRoots() {
-      List<FileCollection> roots = new ArrayList<>();
+      List<FileCollection> roots = new ArrayList<>(producers);
       for (BinaryDependencies dep : dependencies) {
         roots.addAll(dep.headers());
         roots.addAll(dep.sources());
@@ -300,10 +304,18 @@ public class ToolChainGenerator {
 
       List<FileCollection> headers = new ArrayList<>();
       List<FileCollection> sources = new ArrayList<>();
-      for (NativeDependencySet dep : bin.getLibs()) {
-        headers.add(dep.getIncludeRoots());
+      for (var resolution : ((NativeBinarySpecInternal) bin).getAllResolutions()) {
+        NativeDependencySet dep = resolution.getNativeDependencySet();
+        if (resolution.getLibraryBinary() instanceof NativeBinarySpec library) {
+          inputs.producers.add(dep.getIncludeRoots());
+          for (var input : library.getInputs().withType(HeaderExportingSourceSet.class)) {
+            headers.addAll(inputs.files.directoryRoots(input.getExportedHeaders()));
+          }
+        } else {
+          headers.add(inputs.files.expand(dep.getIncludeRoots()));
+        }
         if (dep instanceof SourceContainingNativeDependencySet sourceDep) {
-          sources.add(sourceDep.getSourceRoots());
+          sources.add(inputs.files.expand(sourceDep.getSourceRoots()));
         }
       }
       inputs.dependencies.add(new BinaryDependencies(tc, bo, headers, sources));

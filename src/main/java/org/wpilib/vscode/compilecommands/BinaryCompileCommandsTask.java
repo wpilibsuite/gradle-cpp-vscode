@@ -22,6 +22,7 @@ import org.gradle.api.tasks.TaskAction;
 import org.gradle.api.tasks.UntrackedTask;
 import org.gradle.language.nativeplatform.tasks.AbstractNativeSourceCompileTask;
 import org.gradle.nativeplatform.BuildType;
+import org.wpilib.vscode.tooling.NativeSourceFiles;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -45,9 +46,10 @@ public abstract class BinaryCompileCommandsTask extends DefaultTask {
         buildType = getProject().getObjects().property(BuildType.class);
 
         // Keep producer dependencies intact. Gradle evaluates project providers when storing the cache.
-        getSources().from(compileTask.map(AbstractNativeSourceCompileTask::getSource));
-        getIncludes().from(compileTask.map(AbstractNativeSourceCompileTask::getIncludes));
-        getSystemIncludes().from(compileTask.map(AbstractNativeSourceCompileTask::getSystemIncludes));
+        var objects = getProject().getObjects();
+        getSources().from(compileTask.map(task -> NativeSourceFiles.sources(objects, task.getSource())));
+        getSystemIncludes().from(compileTask.map(task ->
+                NativeSourceFiles.systemIncludes(objects, task.getSystemIncludes())));
         getCompilerArgs().set(compileTask.flatMap(AbstractNativeSourceCompileTask::getCompilerArgs));
         compiler = getProject().provider(() -> NativeCompileSpec.compilerSettings(compileTask.get(), buildType.get()));
     }
