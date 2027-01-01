@@ -189,6 +189,9 @@ class ConfigurationCacheTest extends Specification {
     new File(original, 'cpp/extra.cpp').text = 'int extra() { return 1; }'
     new File(original, 'include/extra.h').text = 'int extra();'
     new File(original, 'cpp/ignored.cpp').text = '// Excluded by the source set'
+    def ignored = new File(projectDir, 'src/ignored')
+    ignored.mkdirs()
+    new File(ignored, 'unwanted.cpp').text = '// Excluded by the directory filter'
     buildFile << """
       def generator = tasks.register('generateFiles', Copy) {
         from 'templates'
@@ -250,6 +253,8 @@ class ConfigurationCacheTest extends Specification {
     [task, view] << [['generateVsCodeConfig', 'generateCompileCommands'], [
         'shared.sourceDirectories',
         'files(shared.sourceDirectories)',
+        '(files("src/ignored") + shared.sourceDirectories).filter { it.name != "ignored" }',
+        '(shared.sourceDirectories + files("src/ignored")) - files("src/ignored")',
         'providers.provider { shared.sourceDirectories }'
     ]].combinations()
   }
@@ -265,6 +270,119 @@ class ConfigurationCacheTest extends Specification {
       compilationDatabases().each { entries ->
         assert entries*.file.toSet() == expected.toSet()
         assert entries.every { header in it.arguments || "/I$header".toString() in it.arguments }
+      }
+    }
+  }
+
+  def "mapped directory providers retain their transformations with #cacheMode"() {
+    given:
+    def root = new File(projectDir, 'src/shared')
+    ['cpp', 'include', 'unused'].each { new File(root, it).mkdirs() }
+    new File(root, 'cpp/extra.cpp').text = '// Extra source'
+    new File(root, 'include/extra.h').text = '// Header'
+    new File(root, 'unused/other.cpp').text = '// Outside the mapped directory'
+    buildFile << '''
+      def shared = objects.sourceDirectorySet('shared', 'shared')
+      shared.srcDir 'src/shared'
+      def roots = files(shared.sourceDirectories)
+      def cppDirs = roots.elements.map { dirs -> dirs.collect { new File(it.asFile, 'cpp') } }
+      def headerDirs = roots.elements.map { dirs -> dirs.collect { new File(it.asFile, 'include') } }
+      model { components { main { sources { cpp {
+        source.srcDir 'src/main/cpp'
+        source.srcDir cppDirs
+        exportedHeaders.srcDir headerDirs
+      } } } } }
+    '''
+    def generate = runnerWithCacheMode(cacheMode, 'clean', 'generateVsCodeConfig', 'generateCompileCommands')
+
+    when:
+    generate.build()
+
+    then:
+    verifyDirectories('src/shared/cpp', 'src/shared/include', 'src/shared')
+
+    when:
+    def repeat = generate.build()
+
+    then:
+    if (cacheMode == '--configuration-cache') {
+      assert repeat.output.contains('Configuration cache entry reused')
+    }
+    verifyDirectories('src/shared/cpp', 'src/shared/include', 'src/shared')
+
+    where:
+    cacheMode << ['--no-configuration-cache', '--configuration-cache']
+  }
+
+  def "subtracted directory views only run the left producer with #cacheMode"() {
+    given:
+    ['kept', 'excluded'].each { new File(projectDir, "templates/$it").mkdirs() }
+    new File(projectDir, 'templates/kept/extra.cpp').text = '// Extra source'
+    new File(projectDir, 'templates/excluded/other.cpp').text = '// Excluded source'
+    buildFile << '''
+      def generator = tasks.register('generateFiles', Copy) {
+        from 'templates'
+        into layout.buildDirectory.dir('generated')
+      }
+      def excludedTask = tasks.register('generateExcluded') {
+        // Depending on this task while generating the config would create a cycle.
+        dependsOn 'generateVsCodeConfig'
+      }
+      def excluded = objects.sourceDirectorySet('excluded', 'excluded')
+      excluded.srcDir files('build/generated/excluded').builtBy(excludedTask).filter { it.isDirectory() }
+      def allDirs = files('build/generated/kept', 'build/generated/excluded').builtBy(generator)
+      def active = allDirs - excluded.sourceDirectories
+      model { components { main { sources { cpp {
+        source.srcDir 'src/main/cpp'
+        source.srcDir active
+        exportedHeaders.srcDir active
+      } } } } }
+    '''
+    def generate = runnerWithCacheMode(cacheMode, 'generateVsCodeConfig', 'generateCompileCommands')
+
+    when:
+    def result = generate.build()
+
+    then:
+    result.task(':generateFiles').outcome == SUCCESS
+    result.task(':generateExcluded') == null
+    verifyDirectories('build/generated/kept', 'build/generated/kept', 'build/generated/excluded')
+
+    when:
+    runner('clean').build()
+    def repeat = generate.build()
+
+    then:
+    if (cacheMode == '--configuration-cache') {
+      assert repeat.output.contains('Configuration cache entry reused')
+    }
+    repeat.task(':generateFiles').outcome == SUCCESS
+    repeat.task(':generateExcluded') == null
+    verifyDirectories('build/generated/kept', 'build/generated/kept', 'build/generated/excluded')
+
+    where:
+    cacheMode << ['--no-configuration-cache', '--configuration-cache']
+  }
+
+  private void verifyDirectories(String cppDir, String headerDir, String unwantedDir) {
+    def cpp = new File(projectDir, cppDir)
+    def sourceDirs = [sources, cpp].collect { it.canonicalPath + File.separator }
+    def header = new File(projectDir, headerDir).canonicalPath
+    def unwanted = new File(projectDir, unwantedDir).canonicalPath
+    def config = new JsonSlurper().parse(new File(projectDir, 'build/vscodeconfig.json'))
+    assert config
+    config.each { platform ->
+      def sourceSet = platform.binaries.first().sourceSets.first()
+      assert sourceSet.source.srcDirs.toSet() == sourceDirs.toSet()
+      assert sourceSet.exportedHeaders.srcDirs == [header + File.separator]
+    }
+    def expected = [new File(sources, 'main.cpp'), new File(cpp, 'extra.cpp')]*.canonicalPath
+    compilationDatabases().each { entries ->
+      assert entries*.file.toSet() == expected.toSet()
+      entries.each { command ->
+        def arguments = command.arguments.collect { it.replaceFirst('^/I', '') }
+        assert header in arguments
+        assert !(unwanted in arguments)
       }
     }
   }

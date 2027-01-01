@@ -13,6 +13,8 @@ import org.gradle.api.file.FileTree;
 import org.gradle.api.file.SourceDirectorySet;
 import org.gradle.api.internal.file.CompositeFileCollection;
 import org.gradle.api.internal.file.DefaultSourceDirectorySet;
+import org.gradle.api.internal.file.FilteredFileCollection;
+import org.gradle.api.internal.file.SubtractingFileCollection;
 import org.gradle.api.internal.file.collections.FileCollectionAdapter;
 import org.gradle.api.internal.file.collections.MinimalFileSet;
 import org.gradle.api.internal.file.collections.ProviderBackedFileCollection;
@@ -76,6 +78,19 @@ public final class NativeSourceFiles {
   // A wrapper can carry its own builtBy tasks. Keep it in the task graph
   // when replacing its contents with the underlying directory collections.
   FileCollection expand(FileCollection files) {
+    if (files instanceof FilteredFileCollection filtered) {
+      FileCollection child = expand(filtered.getCollection());
+      return child == filtered.getCollection() ? files : child.filter(filtered.getFilterSpec());
+    }
+    if (files instanceof SubtractingFileCollection difference) {
+      FileCollection left = expand(difference.getLeft());
+      // Gradle takes build dependencies only from the left operand. Keep
+      // exclusions live without adding their producers to the task graph.
+      var exclusions = new NativeSourceFiles(ignored -> {}, libraryHeaders);
+      FileCollection right = exclusions.expand(difference.getRight());
+      return left == difference.getLeft() && right == difference.getRight() ? files : left.minus(right);
+    }
+
     List<FileCollection> roots = new ArrayList<>();
     if (files instanceof FileCollectionAdapter adapter) {
       visitInputs(adapter, input -> {
