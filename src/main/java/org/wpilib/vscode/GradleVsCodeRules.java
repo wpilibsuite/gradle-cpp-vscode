@@ -1,8 +1,12 @@
 package org.wpilib.vscode;
 
+import java.util.List;
+
+import org.gradle.api.Action;
 import org.gradle.api.Project;
 import org.gradle.api.Task;
 import org.gradle.api.UnknownTaskException;
+import org.gradle.api.internal.tasks.TaskContainerInternal;
 import org.gradle.api.tasks.TaskProvider;
 import org.gradle.internal.service.ServiceRegistry;
 import org.gradle.language.base.internal.ProjectLayout;
@@ -24,8 +28,26 @@ import org.gradle.process.internal.ExecActionFactory;
 import org.wpilib.vscode.compilecommands.BinaryCompileCommandsTask;
 import org.wpilib.vscode.compilecommands.CompileCommand;
 import org.wpilib.vscode.compilecommands.TargetedCompileCommandsTask;
+import org.wpilib.vscode.tooling.NativeSourceFiles;
 
 public class GradleVsCodeRules extends RuleSource {
+  // Gradle also retains eachPlatform actions on the compiler tasks. Only collect
+  // platforms while configuring the model, never serialize it with the toolchain.
+  private static class CollectPlatform<T> implements Action<T> {
+    private final transient List<T> platforms;
+
+    CollectPlatform(List<T> platforms) {
+      this.platforms = platforms;
+    }
+
+    @Override
+    public void execute(T platform) {
+      if (platforms != null) {
+        platforms.add(platform);
+      }
+    }
+  }
+
   @Finalize
   void getPlatformToolChains(NativeToolChainRegistry toolChains, ProjectLayout projectLayout) {
     Project project = (Project)projectLayout.getProjectIdentifier();
@@ -34,14 +56,10 @@ public class GradleVsCodeRules extends RuleSource {
     toolChains.all(tc -> {
       if (tc instanceof VisualCpp) {
         VisualCpp vtc = (VisualCpp)tc;
-        vtc.eachPlatform(t -> {
-          ext._visualCppPlatforms.add(t);
-        });
+        vtc.eachPlatform(new CollectPlatform<>(ext._visualCppPlatforms));
       } else if (tc instanceof GccCompatibleToolChain) {
         GccCompatibleToolChain gtc = (GccCompatibleToolChain)tc;
-        gtc.eachPlatform(t -> {
-            ext._gccLikePlatforms.add(t);
-        });
+        gtc.eachPlatform(new CollectPlatform<>(ext._gccLikePlatforms));
       }
     });
   }
@@ -90,7 +108,13 @@ public class GradleVsCodeRules extends RuleSource {
 
         String ccName = compileTask.getName() + "CompileCommands";
         TaskProvider<BinaryCompileCommandsTask> binaryTask = project.getTasks().register(ccName, BinaryCompileCommandsTask.class, ccTask -> {
-          ccTask.getCompileTask().set(compileTask);
+          // Apply model.tasks rules even when the compile task itself is not in the graph.
+          ccTask.getCompileTask().set(project.provider(() -> {
+            ((TaskContainerInternal) project.getTasks()).prepareForExecution(compileTask);
+            return compileTask;
+          }));
+          ccTask.getIncludes().from(ccTask.getCompileTask().map(task ->
+              NativeSourceFiles.includes(project.getObjects(), bin, task.getIncludes())));
           ccTask.getBuildType().set(bin.getBuildType());
           ccTask.getOutputDirectory().set(project.getLayout().getBuildDirectory().dir(CompileCommand.BINARY_COMPILE_COMMANDS_FOLDER + "/" + ccName));
         });

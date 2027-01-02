@@ -13,6 +13,8 @@ import com.google.gson.GsonBuilder;
 import org.gradle.api.DefaultTask;
 import org.gradle.api.file.RegularFileProperty;
 import org.gradle.api.model.ObjectFactory;
+import org.gradle.api.provider.Property;
+import org.gradle.api.provider.Provider;
 import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.OutputFile;
 import org.gradle.api.tasks.TaskAction;
@@ -20,12 +22,19 @@ import org.wpilib.vscode.tooling.ToolChainGenerator;
 import org.wpilib.vscode.tooling.models.ToolChains;
 
 public class VsCodeConfigurationTask extends DefaultTask {
-  private RegularFileProperty configFile;
+  private final RegularFileProperty configFile;
+  private final Property<ToolChainGenerator.Inputs> toolChainInputs;
+  private final Provider<Boolean> prettyPrinting;
 
   @Inject
   public VsCodeConfigurationTask(ObjectFactory factory) {
     configFile = factory.fileProperty();
-    ext = getProject().getExtensions().getByType(VsCodeConfigurationExtension.class);
+    var ext = getProject().getExtensions().getByType(VsCodeConfigurationExtension.class);
+    toolChainInputs = factory.property(ToolChainGenerator.Inputs.class);
+    toolChainInputs.set(getProject().provider(() -> ToolChainGenerator.prepare(ext)));
+    toolChainInputs.finalizeValueOnRead();
+    dependsOn(toolChainInputs.map(ToolChainGenerator.Inputs::getDependencyRoots));
+    prettyPrinting = getProject().provider(ext::getPrettyPrinting);
   }
 
   @OutputFile
@@ -35,10 +44,13 @@ public class VsCodeConfigurationTask extends DefaultTask {
 
   @Input
   public Set<ToolChains> getToolChains() {
-    return ToolChainGenerator.generateToolChains(ext);
+    return toolChainInputs.get().resolve();
   }
 
-  private final VsCodeConfigurationExtension ext;
+  @Input
+  public boolean getPrettyPrinting() {
+    return prettyPrinting.get();
+  }
 
   @TaskAction
   public void generate() {
@@ -46,7 +58,7 @@ public class VsCodeConfigurationTask extends DefaultTask {
 
     GsonBuilder builder = new GsonBuilder().disableHtmlEscaping();
 
-    if (ext.getPrettyPrinting()) {
+    if (getPrettyPrinting()) {
       builder.setPrettyPrinting();
     }
 
